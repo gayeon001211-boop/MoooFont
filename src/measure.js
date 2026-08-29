@@ -12,6 +12,70 @@ const dist2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) 
 const hex = c => '#' + c.map(v => clamp(Math.round(v), 0, 255).toString(16).padStart(2, '0')).join('');
 const median = xs => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; };
 
+/**
+ * Drop 4-connected blobs of 1s that are small next to the biggest one — a fleck of
+ * hair or background SAM picked up apart from the frame. A real pair of glasses is
+ * sometimes two comparably-sized blobs (left lens, right lens) when SAM doesn't
+ * bridge them, so this keeps any blob at least `minRatio` of the largest rather
+ * than keeping only a single "winner", which would silently throw away one lens.
+ */
+export function largestComponent(mask, w, h, minRatio = 0.15) {
+  const label = new Int32Array(mask.length).fill(-1);
+  const sizes = [];
+  const stack = [];
+  for (let start = 0; start < mask.length; start++) {
+    if (!mask[start] || label[start] !== -1) continue;
+    const id = sizes.length;
+    let size = 0;
+    stack.push(start); label[start] = id;
+    while (stack.length) {
+      const p = stack.pop();
+      size++;
+      const x = p % w, y = (p - x) / w;
+      const nbrs = [];
+      if (x > 0) nbrs.push(p - 1);
+      if (x < w - 1) nbrs.push(p + 1);
+      if (y > 0) nbrs.push(p - w);
+      if (y < h - 1) nbrs.push(p + w);
+      for (const n of nbrs) if (mask[n] && label[n] === -1) { label[n] = id; stack.push(n); }
+    }
+    sizes.push(size);
+  }
+  if (sizes.length <= 1) return mask;
+  const cutoff = Math.max(...sizes) * minRatio;
+  const keep = sizes.map(s => s >= cutoff);
+  if (keep.every(Boolean)) return mask;
+  const out = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i++) if (label[i] !== -1 && keep[label[i]]) out[i] = 1;
+  return out;
+}
+
+/**
+ * Fill background pockets fully enclosed by frame pixels — SAM commonly masks
+ * only the rim, leaving a transparent lens as an unmasked hole, which makes the
+ * lens read as much emptier than it is. Flood-fills real background in from the
+ * image border; whatever 0-pixel that flood never reaches was enclosed, so it
+ * becomes part of the frame.
+ */
+export function fillHoles(mask, w, h) {
+  const reached = new Uint8Array(mask.length);
+  const stack = [];
+  const seed = p => { if (!mask[p] && !reached[p]) { reached[p] = 1; stack.push(p); } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  while (stack.length) {
+    const p = stack.pop();
+    const x = p % w, y = (p - x) / w;
+    if (x > 0) seed(p - 1);
+    if (x < w - 1) seed(p + 1);
+    if (y > 0) seed(p - w);
+    if (y < h - 1) seed(p + w);
+  }
+  const out = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i++) out[i] = mask[i] || !reached[i] ? 1 : 0;
+  return out;
+}
+
 function bbox(mask, w, h) {
   let x0 = w, y0 = h, x1 = -1, y1 = -1, area = 0;
   for (let i = 0; i < mask.length; i++) {
@@ -122,9 +186,10 @@ function rim(mask, img, w, h, lb) {
  *   On a hopeless mask returns { ok:false } with sane defaults so the UI can still
  *   offer a manual pick.
  */
-export function measureFrame(img, mask, w, h, landmarks) {
+export function measureFrame(img, rawMask, w, h, landmarks) {
   const fallback = { ok: false, shape: 'round', rim: 1, frameColor: '#3a3a3a', lensColor: '#ffffff10', spanRatio: 1.55, yRatio: -0.05, score: 0 };
 
+  const mask = fillHoles(largestComponent(rawMask, w, h), w, h);
   const b = bbox(mask, w, h);
   if (!b) return fallback;
   const areaFrac = b.area / (w * h);
